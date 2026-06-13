@@ -253,8 +253,38 @@ impl MemoryEntity {
     }
 
     /// Returns an exclusive slice to the bytes underlying to the byte buffer.
+    ///
+    /// # Note
+    ///
+    /// Since the caller may write anywhere through the returned slice, this
+    /// conservatively marks the whole buffer dirty for the purposes of
+    /// buffer-reuse zeroing. Use [`MemoryEntity::data_mut_range`] when the
+    /// written range is known.
     pub fn data_mut(&mut self) -> &mut [u8] {
+        self.bytes.mark_all_dirty();
         self.bytes.data_mut()
+    }
+
+    /// Returns an exclusive slice to the byte range `[offset, offset+len)`
+    /// of the linear memory, or `None` if the range is out of bounds.
+    ///
+    /// Marks only the requested range dirty, unlike
+    /// [`MemoryEntity::data_mut`].
+    pub(crate) fn data_mut_range(&mut self, offset: usize, len: usize) -> Option<&mut [u8]> {
+        let end = offset.checked_add(len)?;
+        // Marking is conservative: an out-of-bounds range below marks nothing
+        // effective beyond the buffer and the access itself returns `None`.
+        self.bytes.mark_dirty_range(offset, len);
+        self.bytes.data_mut().get_mut(offset..end)
+    }
+
+    /// Returns both the data bytes and the dirty-page mask of the linear
+    /// memory, without marking anything.
+    ///
+    /// Used by the interpreter core, which marks the affected pages itself
+    /// per executed write operation.
+    pub(crate) fn data_and_dirty_mut(&mut self) -> (&mut [u8], &mut [u64]) {
+        self.bytes.data_and_dirty_mut()
     }
 
     /// Reads `n` bytes from `memory[offset..offset+n]` into `buffer`
@@ -282,10 +312,12 @@ impl MemoryEntity {
     pub fn write(&mut self, offset: usize, buffer: &[u8]) -> Result<(), MemoryError> {
         let len_buffer = buffer.len();
         let slice = self
+            .bytes
             .data_mut()
             .get_mut(offset..(offset + len_buffer))
             .ok_or(MemoryError::OutOfBoundsAccess)?;
         slice.copy_from_slice(buffer);
+        self.bytes.mark_dirty_range(offset, len_buffer);
         Ok(())
     }
 }
@@ -405,6 +437,32 @@ impl Memory {
     /// Panics if `ctx` does not own this [`Memory`].
     pub fn data_mut<'a, T: 'a>(&self, ctx: impl Into<StoreContextMut<'a, T>>) -> &'a mut [u8] {
         ctx.into().store.inner.resolve_memory_mut(self).data_mut()
+    }
+
+    /// Returns an exclusive slice to the byte range `[offset, offset+len)` of
+    /// the bytes underlying the [`Memory`], or `None` if the range is out of
+    /// bounds.
+    ///
+    /// # Note
+    ///
+    /// Prefer this over [`Memory::data_mut`] when writing a known range: the
+    /// unrestricted variant has to conservatively treat the whole linear
+    /// memory as written for the purposes of internal buffer reuse.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ctx` does not own this [`Memory`].
+    pub fn data_mut_range<'a, T: 'a>(
+        &self,
+        ctx: impl Into<StoreContextMut<'a, T>>,
+        offset: usize,
+        len: usize,
+    ) -> Option<&'a mut [u8]> {
+        ctx.into()
+            .store
+            .inner
+            .resolve_memory_mut(self)
+            .data_mut_range(offset, len)
     }
 
     /// Returns an exclusive slice to the bytes underlying the [`Memory`], and an exclusive

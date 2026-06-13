@@ -1,7 +1,7 @@
 use crate::{
     core::Trap,
     func::{FuncEntity, HostFuncEntity, HostFuncTrampolineEntity},
-    module::{ImportName, ImportType},
+    module::{ImportName, ImportType, RawImportType},
     AsContext,
     AsContextMut,
     Caller,
@@ -652,7 +652,7 @@ impl<T> Linker<T> {
         // TODO: possibly add further resource limtation here on number of externals.
         // Not clear that user can't import the same external lots of times to inflate this.
         let externals = module
-            .imports()
+            .imports_raw()
             .map(|import| self.process_import(&mut context, import))
             .collect::<Result<Vec<Extern>, Error>>()?;
         module.instantiate(context, externals)
@@ -670,27 +670,49 @@ impl<T> Linker<T> {
     fn process_import(
         &self,
         mut context: impl AsContextMut<UserState = T>,
-        import: ImportType,
+        import: RawImportType,
     ) -> Result<Extern, Error> {
         assert!(Engine::same(self.engine(), context.as_context().engine()));
         let import_name = import.import_name();
-        let module_name = import.module();
-        let field_name = import.name();
+        let module_name = import_name.module();
+        let field_name = import_name.name();
         let resolved = self
             .get_definition(context.as_context(), module_name, field_name)
-            .ok_or_else(|| LinkerError::missing_definition(&import))?;
-        let invalid_type = || LinkerError::invalid_type_definition(&import, &resolved.ty(&context));
-        match import.ty() {
-            ExternType::Func(expected_type) => {
-                let found_type = resolved
-                    .ty(&context)
-                    .func()
-                    .cloned()
-                    .ok_or_else(invalid_type)?;
-                if &found_type != expected_type {
+            .ok_or_else(|| {
+                let import = ImportType::new(import_name, import.to_extern_type(self.engine()));
+                LinkerError::missing_definition(&import)
+            })?;
+        // Resolves the full extern types for error reporting only: doing so on
+        // the success path would require engine-internal locking per import.
+        let invalid_type = || {
+            let import = ImportType::new(import_name, import.to_extern_type(self.engine()));
+            LinkerError::invalid_type_definition(&import, &resolved.ty(&context))
+        };
+        match &import {
+            RawImportType::Func(_, expected_dedup) => {
+                let expected_dedup = *expected_dedup;
+                // Compare deduplicated function types directly: the linker,
+                // module and store all share the same engine (asserted above
+                // and upon linker definition), under which equal function
+                // types are deduplicated to equal entities. This avoids
+                // resolving (lock + clone) the full types on the hot path.
+                let actual_dedup = match &resolved {
+                    Definition::HostFunc(host_func) => *host_func.ty_dedup(),
+                    Definition::Extern(Extern::Func(func)) => {
+                        *func.ty_dedup(context.as_context())
+                    }
+                    _ => return Err(invalid_type()).map_err(Into::into),
+                };
+                if actual_dedup != expected_dedup {
+                    let expected_type = self
+                        .engine()
+                        .resolve_func_type(&expected_dedup, FuncType::clone);
+                    let found_type = self
+                        .engine()
+                        .resolve_func_type(&actual_dedup, FuncType::clone);
                     return Err(LinkerError::func_type_mismatch(
                         import_name,
-                        expected_type,
+                        &expected_type,
                         &found_type,
                     ))
                     .map_err(Into::into);
@@ -700,7 +722,7 @@ impl<T> Linker<T> {
                     .expect("already asserted that `resolved` is a function");
                 Ok(Extern::Func(func))
             }
-            ExternType::Table(expected_type) => {
+            RawImportType::Table(_, expected_type) => {
                 let table = resolved
                     .as_extern()
                     .copied()
@@ -712,7 +734,7 @@ impl<T> Linker<T> {
                 })?;
                 Ok(Extern::Table(table))
             }
-            ExternType::Memory(expected_type) => {
+            RawImportType::Memory(_, expected_type) => {
                 let memory = resolved
                     .as_extern()
                     .copied()
@@ -724,7 +746,7 @@ impl<T> Linker<T> {
                 })?;
                 Ok(Extern::Memory(memory))
             }
-            ExternType::Global(expected_type) => {
+            RawImportType::Global(_, expected_type) => {
                 let global = resolved
                     .as_extern()
                     .copied()

@@ -21,6 +21,10 @@ use wasmi_core::UntypedValue;
 pub struct InstanceCache {
     /// The bytes of a default linear memory of the currently used [`Instance`].
     default_memory_bytes: Option<NonNull<[u8]>>,
+    /// The dirty-page mask belonging to the cached default linear memory
+    /// bytes, populated and invalidated together with them. The executor
+    /// marks pages here for every memory write it performs.
+    default_memory_dirty: Option<NonNull<[u64]>>,
     /// The last accessed global variable value of the currently used [`Instance`].
     last_global: Option<(GlobalIdx, NonNull<UntypedValue>)>,
     /// The current instance in use.
@@ -42,6 +46,7 @@ impl From<&'_ Instance> for InstanceCache {
             last_func: None,
             last_global: None,
             default_memory_bytes: None,
+            default_memory_dirty: None,
         }
     }
 }
@@ -63,6 +68,7 @@ impl InstanceCache {
         self.last_func = None;
         self.last_global = None;
         self.default_memory_bytes = None;
+        self.default_memory_dirty = None;
     }
 
     /// Updates the currently used instance resetting all cached entities.
@@ -118,11 +124,12 @@ impl InstanceCache {
         &mut self,
         ctx: &'a mut StoreInner,
         segment: DataSegmentIdx,
-    ) -> (&'a mut [u8], &'a [u8]) {
+    ) -> (&'a mut [u8], &'a mut [u64], &'a [u8]) {
         let seg = self.get_data_segment(ctx, segment.to_u32());
         let mem = self.default_memory(ctx);
         let (memory, segment) = ctx.resolve_memory_mut_and_data_segment(mem, &seg);
-        (memory.data_mut(), segment.bytes())
+        let (bytes, dirty) = memory.data_and_dirty_mut();
+        (bytes, dirty, segment.bytes())
     }
 
     /// Loads the [`ElementSegment`] at `index` of the currently used [`Instance`].
@@ -185,22 +192,50 @@ impl InstanceCache {
     /// This avoids one indirection compared to using the `default_memory`.
     #[inline]
     pub fn default_memory_bytes<'ctx>(&mut self, ctx: &'ctx mut StoreInner) -> &'ctx mut [u8] {
-        let bytes = match self.default_memory_bytes {
-            Some(ref mut cached) => cached,
-            None => self.load_default_memory_bytes(ctx),
+        if self.default_memory_bytes.is_none() {
+            self.load_default_memory_bytes(ctx);
+        }
+        let Some(bytes) = self.default_memory_bytes.as_mut() else {
+            unreachable!("just loaded the default memory bytes")
         };
         unsafe { bytes.as_mut() }
     }
 
-    /// Loads and populates the cached default memory instance.
+    /// Returns the cached default linear memory bytes together with its
+    /// dirty-page mask.
     ///
-    /// Returns an exclusive reference to the cached default memory.
+    /// The executor uses this for memory writes: it writes through the bytes
+    /// slice and marks the affected pages in the mask.
+    #[inline]
+    pub fn default_memory_bytes_and_dirty<'ctx>(
+        &mut self,
+        ctx: &'ctx mut StoreInner,
+    ) -> (&'ctx mut [u8], &'ctx mut [u64]) {
+        if self.default_memory_bytes.is_none() {
+            self.load_default_memory_bytes(ctx);
+        }
+        let (Some(bytes), Some(dirty)) = (
+            self.default_memory_bytes.as_mut(),
+            self.default_memory_dirty.as_mut(),
+        ) else {
+            unreachable!("just loaded the default memory bytes and dirty mask")
+        };
+        // SAFETY: both pointers were created together from the same live
+        // `MemoryEntity` (distinct allocations: data bytes vs. dirty mask)
+        // and are invalidated together whenever the entity may change or
+        // move (memory.grow, host calls, instance switch).
+        unsafe { (bytes.as_mut(), dirty.as_mut()) }
+    }
+
+    /// Loads and populates the cached default memory instance bytes and
+    /// dirty-page mask.
     #[cold]
     #[inline]
-    fn load_default_memory_bytes(&mut self, ctx: &mut StoreInner) -> &mut NonNull<[u8]> {
+    fn load_default_memory_bytes(&mut self, ctx: &mut StoreInner) {
         let memory = *self.default_memory(ctx);
-        self.default_memory_bytes
-            .insert(ctx.resolve_memory_mut(&memory).data_mut().into())
+        let (bytes, dirty) = ctx.resolve_memory_mut(&memory).data_and_dirty_mut();
+        self.default_memory_bytes = Some(bytes.into());
+        self.default_memory_dirty = Some(dirty.into());
     }
 
     /// Clears the cached default memory instance.
@@ -214,6 +249,7 @@ impl InstanceCache {
     #[inline]
     pub fn reset_default_memory_bytes(&mut self) {
         self.default_memory_bytes = None;
+        self.default_memory_dirty = None;
         self.last_global = None;
     }
 

@@ -219,6 +219,26 @@ impl Module {
         }
     }
 
+    /// Returns an iterator over the imports of the [`Module`] with function
+    /// types in deduplicated form.
+    ///
+    /// # Note
+    ///
+    /// Unlike [`Module::imports`] this does not resolve [`DedupFuncType`]s
+    /// into full [`FuncType`]s, avoiding engine-internal locking and
+    /// allocation on the instantiation hot path.
+    pub(crate) fn imports_raw(&self) -> ModuleRawImportsIter {
+        let len_imported_funcs = self.imports.len_funcs;
+        let len_imported_globals = self.imports.len_globals;
+        ModuleRawImportsIter {
+            names: self.imports.items.iter(),
+            funcs: self.funcs[..len_imported_funcs].iter(),
+            tables: self.tables.iter(),
+            memories: self.memories.iter(),
+            globals: self.globals[..len_imported_globals].iter(),
+        }
+    }
+
     /// Returns an iterator over the internally defined [`Func`].
     ///
     /// [`Func`]: [`crate::Func`]
@@ -420,6 +440,111 @@ impl<'module> ImportType<'module> {
     /// Returns the import item type.
     pub fn ty(&self) -> &ExternType {
         &self.ty
+    }
+}
+
+/// A descriptor for an imported value into a Wasm [`Module`] carrying
+/// function types in deduplicated form.
+///
+/// # Note
+///
+/// Unlike [`ImportType`] this does not resolve [`DedupFuncType`]s into full
+/// [`FuncType`]s. Resolution requires engine-internal locking and is only
+/// needed for error reporting, so it is deferred via
+/// [`RawImportType::to_extern_type`].
+#[derive(Debug)]
+pub(crate) enum RawImportType<'module> {
+    /// An imported function with its deduplicated function type.
+    Func(&'module ImportName, DedupFuncType),
+    /// An imported table.
+    Table(&'module ImportName, TableType),
+    /// An imported linear memory.
+    Memory(&'module ImportName, MemoryType),
+    /// An imported global variable.
+    Global(&'module ImportName, GlobalType),
+}
+
+impl<'module> RawImportType<'module> {
+    /// Returns the import name.
+    pub(crate) fn import_name(&self) -> &'module ImportName {
+        match self {
+            Self::Func(name, _)
+            | Self::Table(name, _)
+            | Self::Memory(name, _)
+            | Self::Global(name, _) => name,
+        }
+    }
+
+    /// Resolves this import type into an [`ExternType`].
+    ///
+    /// This is intended for error reporting only since resolving the
+    /// function type acquires an engine-internal lock.
+    pub(crate) fn to_extern_type(&self, engine: &Engine) -> ExternType {
+        match *self {
+            Self::Func(_, func_type) => {
+                ExternType::Func(engine.resolve_func_type(&func_type, FuncType::clone))
+            }
+            Self::Table(_, table_type) => ExternType::Table(table_type),
+            Self::Memory(_, memory_type) => ExternType::Memory(memory_type),
+            Self::Global(_, global_type) => ExternType::Global(global_type),
+        }
+    }
+}
+
+/// An iterator over the imports of a [`Module`] yielding [`RawImportType`]s.
+#[derive(Debug)]
+pub(crate) struct ModuleRawImportsIter<'a> {
+    names: SliceIter<'a, Imported>,
+    funcs: SliceIter<'a, DedupFuncType>,
+    tables: SliceIter<'a, TableType>,
+    memories: SliceIter<'a, MemoryType>,
+    globals: SliceIter<'a, GlobalType>,
+}
+
+impl<'a> Iterator for ModuleRawImportsIter<'a> {
+    type Item = RawImportType<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let import = match self.names.next() {
+            None => return None,
+            Some(imported) => match imported {
+                Imported::Func(name) => {
+                    let func_type = self.funcs.next().unwrap_or_else(|| {
+                        panic!("unexpected missing imported function for {name:?}")
+                    });
+                    RawImportType::Func(name, *func_type)
+                }
+                Imported::Table(name) => {
+                    let table_type = self.tables.next().unwrap_or_else(|| {
+                        panic!("unexpected missing imported table for {name:?}")
+                    });
+                    RawImportType::Table(name, *table_type)
+                }
+                Imported::Memory(name) => {
+                    let memory_type = self.memories.next().unwrap_or_else(|| {
+                        panic!("unexpected missing imported linear memory for {name:?}")
+                    });
+                    RawImportType::Memory(name, *memory_type)
+                }
+                Imported::Global(name) => {
+                    let global_type = self.globals.next().unwrap_or_else(|| {
+                        panic!("unexpected missing imported global variable for {name:?}")
+                    });
+                    RawImportType::Global(name, *global_type)
+                }
+            },
+        };
+        Some(import)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.names.size_hint()
+    }
+}
+
+impl<'a> ExactSizeIterator for ModuleRawImportsIter<'a> {
+    fn len(&self) -> usize {
+        ExactSizeIterator::len(&self.names)
     }
 }
 

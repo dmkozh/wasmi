@@ -123,6 +123,35 @@ type WasmStoreOp = fn(
     value: UntypedValue,
 ) -> Result<(), TrapCode>;
 
+/// Marks the dirty-page bits covering the byte range `[start, start+len)` in
+/// the linear memory dirty mask.
+///
+/// Pages beyond the mask are ignored: an out-of-bounds write traps without
+/// writing anything, so it cannot dirty any memory. Marking a superset of the
+/// actually written range is always safe (it only causes extra zeroing on
+/// buffer reuse), so callers may over-approximate `len`.
+///
+/// Keep the page size in sync with `memory::buffer`.
+#[inline(always)]
+fn mark_dirty_pages(dirty: &mut [u64], start: u64, len: u64) {
+    const DIRTY_PAGE_SHIFT: u64 = 12;
+    if len == 0 {
+        return;
+    }
+    let first = start >> DIRTY_PAGE_SHIFT;
+    let last = (start.saturating_add(len - 1)) >> DIRTY_PAGE_SHIFT;
+    for page in first..=last {
+        let Ok(word_idx) = usize::try_from(page >> 6) else {
+            break;
+        };
+        if let Some(word) = dirty.get_mut(word_idx) {
+            *word |= 1u64 << (page & 63);
+        } else {
+            break;
+        }
+    }
+}
+
 /// An error that can occur upon `memory.grow` or `table.grow`.
 #[derive(Copy, Clone)]
 pub enum EntityGrowError {
@@ -489,7 +518,12 @@ impl<'ctx, 'engine> Executor<'ctx, 'engine> {
         store_wrap: WasmStoreOp,
     ) -> Result<(), TrapCode> {
         let (address, value) = self.sp.pop2();
-        let memory = self.cache.default_memory_bytes(self.ctx);
+        let (memory, dirty) = self.cache.default_memory_bytes_and_dirty(self.ctx);
+        // Mark a conservative 16 bytes (the widest store is 8 bytes) at the
+        // effective address dirty; out-of-bounds marks are ignored and the
+        // store itself traps below without writing.
+        let effective = u64::from(u32::from(address)) + u64::from(offset.into_inner());
+        mark_dirty_pages(dirty, effective, 16);
         store_wrap(memory, address, offset.into_inner(), value)?;
         self.try_next_instr()
     }
@@ -1147,9 +1181,9 @@ impl<'ctx, 'engine> Executor<'ctx, 'engine> {
         self.consume_fuel_with(
             |costs| costs.fuel_for_bytes(n as u64),
             |this| {
-                let memory = this
-                    .cache
-                    .default_memory_bytes(this.ctx)
+                let (memory, dirty) = this.cache.default_memory_bytes_and_dirty(this.ctx);
+                mark_dirty_pages(dirty, offset as u64, n as u64);
+                let memory = memory
                     .get_mut(offset..)
                     .and_then(|memory| memory.get_mut(..n))
                     .ok_or(TrapCode::MemoryOutOfBounds)?;
@@ -1170,7 +1204,8 @@ impl<'ctx, 'engine> Executor<'ctx, 'engine> {
         self.consume_fuel_with(
             |costs| costs.fuel_for_bytes(n as u64),
             |this| {
-                let data = this.cache.default_memory_bytes(this.ctx);
+                let (data, dirty) = this.cache.default_memory_bytes_and_dirty(this.ctx);
+                mark_dirty_pages(dirty, dst_offset as u64, n as u64);
                 // These accesses just perform the bounds checks required by the Wasm spec.
                 data.get(src_offset..)
                     .and_then(|memory| memory.get(..n))
@@ -1195,9 +1230,10 @@ impl<'ctx, 'engine> Executor<'ctx, 'engine> {
         self.consume_fuel_with(
             |costs| costs.fuel_for_bytes(n as u64),
             |this| {
-                let (memory, data) = this
+                let (memory, dirty, data) = this
                     .cache
                     .get_default_memory_and_data_segment(this.ctx, segment);
+                mark_dirty_pages(dirty, dst_offset as u64, n as u64);
                 let memory = memory
                     .get_mut(dst_offset..)
                     .and_then(|memory| memory.get_mut(..n))

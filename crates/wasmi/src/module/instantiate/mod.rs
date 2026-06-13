@@ -5,7 +5,7 @@ mod pre;
 mod tests;
 
 pub use self::{error::InstantiationError, pre::InstancePre};
-use super::{element::ElementSegmentKind, export, ConstExpr, DataSegmentKind, Module};
+use super::{element::ElementSegmentKind, export, ConstExpr, DataSegmentKind, Module, RawImportType};
 use crate::{
     func::WasmFuncEntity,
     memory::{DataSegment, MemoryError},
@@ -15,7 +15,6 @@ use crate::{
     ElementSegment,
     Error,
     Extern,
-    ExternType,
     FuncRef,
     FuncType,
     Global,
@@ -100,7 +99,7 @@ impl Module {
     where
         I: IntoIterator<Item = Extern>,
     {
-        let mut imports = self.imports();
+        let mut imports = self.imports_raw();
         let mut externals = externals.into_iter();
         loop {
             // Iterate on module imports and the given external values in lock-step fashion.
@@ -114,42 +113,45 @@ impl Module {
                     return Err(InstantiationError::ImportsExternalsLenMismatch)
                 }
             };
-            match (import.ty(), external) {
-                (ExternType::Func(expected_signature), Extern::Func(func)) => {
-                    let actual_signature = func.ty_dedup(context.as_context());
-                    let actual_signature = self
-                        .engine
-                        .resolve_func_type(actual_signature, FuncType::clone);
-                    // Note: We can compare function signatures without resolving them because
-                    //       we deduplicate them before registering. Therefore two equal instances of
-                    //       [`SignatureEntity`] will be associated to the same [`Signature`].
-                    if &actual_signature != expected_signature {
-                        // Note: In case of error we could resolve the signatures for better error readability.
+            match (&import, external) {
+                (RawImportType::Func(_, expected_dedup), Extern::Func(func)) => {
+                    // Compare deduplicated function types directly: equal
+                    // function types under the same engine are deduplicated to
+                    // equal entities, so resolving (lock + clone) the full
+                    // types is only needed for the error message.
+                    let actual_dedup = *func.ty_dedup(context.as_context());
+                    if actual_dedup != *expected_dedup {
+                        let actual_signature = self
+                            .engine
+                            .resolve_func_type(&actual_dedup, FuncType::clone);
+                        let expected_signature = self
+                            .engine
+                            .resolve_func_type(expected_dedup, FuncType::clone);
                         return Err(InstantiationError::SignatureMismatch {
                             actual: actual_signature,
-                            expected: expected_signature.clone(),
+                            expected: expected_signature,
                         });
                     }
                     builder.push_func(func);
                 }
-                (ExternType::Table(required), Extern::Table(table)) => {
+                (RawImportType::Table(_, required), Extern::Table(table)) => {
                     let imported = table.dynamic_ty(context.as_context());
                     imported.is_subtype_or_err(required)?;
                     builder.push_table(table);
                 }
-                (ExternType::Memory(required), Extern::Memory(memory)) => {
+                (RawImportType::Memory(_, required), Extern::Memory(memory)) => {
                     let imported = memory.dynamic_ty(context.as_context());
                     imported.is_subtype_or_err(required)?;
                     builder.push_memory(memory);
                 }
-                (ExternType::Global(required), Extern::Global(global)) => {
+                (RawImportType::Global(_, required), Extern::Global(global)) => {
                     let imported = global.ty(context.as_context());
                     required.satisfies(&imported)?;
                     builder.push_global(global);
                 }
                 (expected_import, actual_extern_val) => {
                     return Err(InstantiationError::ImportsExternalsMismatch {
-                        expected: expected_import.clone(),
+                        expected: expected_import.to_extern_type(&self.engine),
                         actual: actual_extern_val,
                     });
                 }
